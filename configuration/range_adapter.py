@@ -173,11 +173,13 @@ def get_uniform_bin_index(value, minimum, maximum, bins):
 
     return index
 
-def unlock_parameters_for_randomization(all_definitions, current_ranges, completed_count):
+def unlock_parameters_for_randomization(all_definitions, current_ranges, completed_count, meaningful_mode):
     for name, definition in all_definitions.items():
-        if not definition.get("randomizable", True) or not definition.get("meaningful", True):
+        if not definition.get("randomizable", True):
             continue
 
+        if meaningful_mode == True and not definition.get("meaningful", True):
+            continue
 
         unlock_after_value = definition.get("unlock_after", 0)
 
