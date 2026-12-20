@@ -80,12 +80,14 @@ def main():
     # Example interaction
     # init once
     name, machine, sqlite, supabase = storage_scripts.init()
+
+    sqlite.execute("SELECT * FROM machine_specs")
     # data gathering loop that fills run_data
-    run_data = create_sample_run_data(name, machine)
-    # immediately save run data locally
-    local_store.insert_run(sqlite, "our_run_data", run_data)
-    # on each uploading try can try to also sync all unuploaded stuff
-    storage_scripts.sync_with_cloud(sqlite, supabase)
+    # run_data = create_sample_run_data(name, machine)
+    # # immediately save run data locally
+    # local_store.insert_run(sqlite, "our_run_data", asdict(run_data))
+    # # on each uploading try can try to also sync all unuploaded stuff
+    # storage_scripts.sync_with_cloud(sqlite, supabase)
 
 
 if __name__ == "__main__":
