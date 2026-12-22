@@ -3,13 +3,22 @@ import yaml
 import random
 import json
 import math
+import uuid
+
+from storage.run_data_model import (
+    PlannedRunData,
+    ExperimentType,
+    ExperimentStatus,
+)
+from storage import local_store, storage_scripts
+
+from runner.machine_specs import read_specs
 
 ROOT = Path(__file__).resolve().parent.parent # Parent of this parent folder is root
 
 BASE_CONFIG_TEMPLATE = ROOT / "ml-agents" / "config" / "ppo" / "3DBallHard.yaml"
 OUTPUT_DIRECTORY = ROOT / "configuration" / "generated_configs"
 
-PLAN_PATH = OUTPUT_DIRECTORY.parent / "experiment_plan.json"
 
 MAX_EXPERIMENT_PLAN_SIZE = 25
 
@@ -135,6 +144,84 @@ def sample_parameters(rng, all_ranges_path, current_ranges_path):
 
     return selected
 
+def generate_planned_run(hardware, hyperparameters, machine_specs, name, machine, training_seed, sampling_seed) -> PlannedRunData:
+
+    experiment_type = {
+        "RQ1": ExperimentType.ALTER_HARDWARE.value,
+        "RQ2": ExperimentType.ALTER_PARAMETERS.value,
+        "RQ3": ExperimentType.ALTER_BOTH.value
+    }[RESEARCH_QUESTION_FOCUS]
+
+    memory_limit = hardware["memory_limit_gb"]
+
+    return PlannedRunData(
+        # Id
+        id=str(uuid.uuid4()),
+        name=name,
+        machine_id=machine,
+        experiment_type=experiment_type,
+        status=ExperimentStatus.AWAITING_EXECUTION.value,
+
+        # Hardware specs
+        os_name=machine_specs.os_name,
+        cpu_model=machine_specs.cpu_model,
+        cpu_physical_cores_total=machine_specs.cpu_physical_cores_total,
+        cpu_logical_cores_total=machine_specs.cpu_logical_cores_total,
+        cpu_p_core_max_ghz=machine_specs.cpu_p_core_max_ghz,
+        cpu_e_core_max_ghz=machine_specs.cpu_e_core_max_ghz,
+        ram_total_mb=machine_specs.ram_total_mb,
+        ram_speed_mhz=machine_specs.ram_speed_mhz,
+        ram_type=machine_specs.ram_type,
+
+        # Planned hardware allocations
+        cpu_p_cores_allocated=hardware["cpu_cores"],
+        cpu_e_cores_allocated=0,
+        ram_allocated_limit_mb=(
+            int(memory_limit * 1024)
+            if memory_limit is not None
+            else None
+        ),
+
+        # Training params
+        algo=hyperparameters["trainer_type"].upper(),
+        seed=training_seed,
+        learning_rate=hyperparameters["learning_rate"],
+        learning_rate_schedule=hyperparameters["learning_rate_schedule"],
+        batch_size=hyperparameters["batch_size"],
+        buffer_size=hyperparameters["buffer_size"],
+        normalize=hyperparameters["normalize"],
+        hidden_units=hyperparameters["hidden_units"],
+        num_layers=hyperparameters["num_layers"],
+        vis_encode_type=hyperparameters["vis_encode_type"],
+        gamma=hyperparameters["gamma"],
+        reward_strength=hyperparameters["reward_strength"],
+        keep_checkpoints=hyperparameters["keep_checkpoints"],
+        max_steps=hyperparameters["max_steps"],
+        time_horizon=hyperparameters["time_horizon"],
+        summary_freq=hyperparameters["summary_freq"],
+
+        # PPO
+        ppo_beta=hyperparameters.get("beta"),
+        ppo_epsilon=hyperparameters.get("epsilon"),
+        ppo_lambd=hyperparameters.get("lambd"),
+        ppo_num_epoch=hyperparameters.get("num_epoch"),
+
+        # SAC
+        sac_buffer_init_steps=hyperparameters.get("buffer_init_steps"),
+        sac_tau=hyperparameters.get("tau"),
+        sac_steps_per_update=hyperparameters.get("steps_per_update"),
+        sac_save_replay_buffer=hyperparameters.get("save_replay_buffer"),
+        sac_init_entcoef=hyperparameters.get("init_entcoef"),
+        sac_reward_signal_steps_per_update=hyperparameters.get(
+            "reward_signal_steps_per_update"
+        ),
+
+        # Sampling metadata
+        sampling_seed=sampling_seed,
+        adaptability_mode=ADAPTABILITY_MODE,
+        meaningful_mode=MEANINGFUL_MODE
+    )
+
 def generate_experiment_plan(count=25, seed=None):
 
     if not 1 <= count <= MAX_EXPERIMENT_PLAN_SIZE:
@@ -148,79 +235,60 @@ def generate_experiment_plan(count=25, seed=None):
     if RESEARCH_QUESTION_FOCUS not in ("RQ1", "RQ2", "RQ3"):
         raise ValueError(f"Invalid focus: {RESEARCH_QUESTION_FOCUS}")
 
-    if can_reset_plan():
-        experiments = []
-        add_count = count
+    name = storage_scripts.get_name()
+    machine = storage_scripts.get_machine_name()
+    machine_specs = read_specs()
 
-    elif PLAN_PATH.exists():
-        with open(PLAN_PATH, "r", encoding="utf-8") as file:
-            all_experiments = json.load(file)
-            experiments = []
 
-            for experiment in all_experiments:
-                if experiment["status"] not in ("Done", "Failure"):
-                    experiments.append(experiment)
+    sqlite = local_store.get_db()
 
-            add_count = max(0, count - len(experiments))
+    try:
+        local_store.init_db(sqlite)
 
-    else:
-        experiments = []
-        add_count = count
+        outstanding_count = local_store.count_remaining_experiments(
+            sqlite, machine
+        )
 
-    index = 1
-    generated_count = 0
-    while generated_count < add_count:
+        add_count = max(0, count - outstanding_count)
 
-        id_exists = False
+        for i in range(add_count):
 
-        for experiment in experiments:
-            if experiment["experiment_id"] == index:
-                id_exists = True
-                break
+            hardware = DEFAULT_HARDWARE.copy()
+            hyperparameters = get_default_training_parameters()
 
-        if id_exists:
-            index +=1
-            continue
+            if RESEARCH_QUESTION_FOCUS in ("RQ1", "RQ3"):
+                hardware.update(sample_parameters(
+                    rng,
+                    HARDWARE_ALL_RANGES,
+                    HARDWARE_CURRENT_RANGES
+                ))
 
-        hardware = DEFAULT_HARDWARE.copy()
-        training_parameters = get_default_training_parameters()
+            if RESEARCH_QUESTION_FOCUS in ("RQ2", "RQ3"):
+                hyperparameters.update(sample_parameters(
+                    rng,
+                    TRAINING_PARAMETERS_ALL_RANGES,
+                    TRAINING_PARAMETERS_CURRENT_RANGES
+                ))
 
-        if RESEARCH_QUESTION_FOCUS in ("RQ1", "RQ3"):
-            hardware.update(sample_parameters(
-                rng,
-                HARDWARE_ALL_RANGES,
-                HARDWARE_CURRENT_RANGES
-            ))
+            # TODO: INSERT VALIDATION FOR HYPERPARAMETERS HERE -> Marcel
 
-        if RESEARCH_QUESTION_FOCUS in ("RQ2", "RQ3"):
-            training_parameters.update(sample_parameters(
-                rng,
-                TRAINING_PARAMETERS_ALL_RANGES,
-                TRAINING_PARAMETERS_CURRENT_RANGES
-            ))
+            experiment = generate_planned_run(
+                hardware=hardware,
+                hyperparameters=hyperparameters,
+                machine_specs=machine_specs,
+                name=name,
+                machine=machine,
+                training_seed=random.SystemRandom().randrange(2**31),
+                sampling_seed=seed
+            )
 
-        # TODO: INSERT VALIDATION FOR HYPERPARAMETERS HERE -> Marcel
+            local_store.insert_run(sqlite, "planned_runs", experiment)
 
-        experiments.append({
-            "experiment_id": index,
-            "status": "Awaiting execution",
-            "research_focus": RESEARCH_QUESTION_FOCUS,
-            "adaptability_mode": ADAPTABILITY_MODE,
-            "meaningful_mode": MEANINGFUL_MODE,
-            "sampling_seed": seed,
-            "hardware": hardware,
-            "training_parameters": training_parameters
-        })
+        print(f"Generated {add_count} new experiments.")
 
-        generated_count += 1
-        index += 1
+    finally:
+        sqlite.close()
 
-    experiments.sort(key=lambda experiment: experiment["experiment_id"])
-
-    with open(PLAN_PATH, "w", encoding="utf-8") as file:
-        json.dump(experiments, file, indent=4)
-
-    return PLAN_PATH
 
 def get_default_training_parameters():
     with open(BASE_CONFIG_TEMPLATE, "r", encoding="utf-8") as file:
@@ -242,58 +310,6 @@ def get_default_training_parameters():
     }
 
     return defaults
-
-def get_next_experiment():
-
-    with open(PLAN_PATH, "r", encoding="utf-8") as file:
-        experiments = json.load(file)
-
-        pending_experiments = [
-            experiment
-            for experiment in experiments
-            if experiment["status"] == "Awaiting execution"
-        ]
-
-        if not pending_experiments:
-            print(f"No more experiments left to perform from latest plan")
-            return None
-
-        return min(pending_experiments, key=lambda experiment: experiment["experiment_id"])
-
-def can_reset_plan():
-    if not PLAN_PATH.exists():
-        return True
-
-    with open(PLAN_PATH, "r", encoding="utf-8") as file:
-        experiments = json.load(file)
-
-    end_statuses = {"Done", "Failure"}
-
-    for experiment in experiments:
-        if experiment["status"] not in end_statuses:
-            return False
-
-    return True
-
-def update_experiment_status(experiment_id, new_status):
-
-    with open(PLAN_PATH, "r", encoding="utf-8") as file:
-        experiments = json.load(file)
-
-    valid_statuses = {"Awaiting execution", "Executing", "Done", "Failure"}
-
-    if new_status not in valid_statuses:
-        raise ValueError(f"Status {new_status} is invalid")
-
-    for experiment in experiments:
-        if experiment["experiment_id"] == experiment_id:
-            experiment["status"] = new_status
-            break
-    else: 
-        raise ValueError(f"Experiment {experiment_id} could not be found")
-
-    with open(PLAN_PATH, "w", encoding="utf-8") as file:
-        json.dump(experiments, file, indent=4)
 
 
 if __name__ == "__main__":

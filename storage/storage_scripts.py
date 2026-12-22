@@ -38,7 +38,7 @@ def init():
 
 
 def sync_with_cloud(sqlite: sqlite3.Connection, supabase: Client):
-    tables = ["our_run_data", "external_run_data", "machine_specs"]
+    tables = ["planned_runs", "our_run_data", "external_run_data", "machine_specs"]
     for table_name in tables:
         pending_runs = local_store.get_pending_runs(sqlite, table_name)
         print(pending_runs)

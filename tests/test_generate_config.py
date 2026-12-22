@@ -1,5 +1,5 @@
-
-import json
+from dataclasses import replace
+import uuid
 import random
 import tempfile
 import unittest
@@ -10,8 +10,150 @@ import yaml
 
 from configuration import generate_config as generator
 
+import sqlite3
+import uuid
+
+from dataclasses import asdict, replace
+from runner.machine_specs import HardwareSpecs
+from storage import local_store
+from storage.run_data_model import (
+    PlannedRunData,
+    ExperimentStatus,
+    ExperimentType
+)
 
 class TestGenerateConfig(unittest.TestCase):
+
+    # Creates a usable planned run to test methods
+    def _create_artificial_planned_run(self):
+        artificial_machine_specs = HardwareSpecs(
+            os_name = "Windows",
+            cpu_model = "Test CPU model",
+            cpu_physical_cores_total=8,
+            cpu_logical_cores_total=16,
+            cpu_p_cores_allocated=8,
+            cpu_e_cores_allocated=0,
+            cpu_p_core_max_ghz=4.5,
+            cpu_e_core_max_ghz=0.0,
+            ram_total_mb=16384
+        )
+
+        with (
+            patch.object(generator, "RESEARCH_QUESTION_FOCUS", "RQ3"),
+            patch.object(generator, "ADAPTABILITY_MODE", True),
+            patch.object(generator, "MEANINGFUL_MODE", True)
+        ):
+            return generator.generate_planned_run(hardware={"cpu_cores": 4, "memory_limit_gb": 8},
+                                                  hyperparameters=generator.get_default_training_parameters(),
+                                                  machine_specs = artificial_machine_specs,
+                                                  name="Tester",
+                                                  machine= "Test machine",
+                                                  training_seed=42,
+                                                  sampling_seed = 12345
+            )
+
+    def _create_test_database(self):
+        migration_path = (
+            generator.ROOT
+            / "storage"
+            / "supabase"
+            / "migrations"
+            / "20261220030000_planned_runs.sql"
+        )
+
+        conn = sqlite3.connect(":memory:")
+        conn.row_factory = sqlite3.Row
+
+        conn.executescript(
+            migration_path.read_text(encoding="utf-8")
+        )
+
+        self.addCleanup(conn.close)
+
+        return conn
+
+    def test_generate_planned_run(self):
+        planned_run = self._create_artificial_planned_run()
+        defaults  = generator.get_default_training_parameters()
+
+        self.assertIsInstance(planned_run, PlannedRunData)
+
+        self.assertEqual(str(uuid.UUID(planned_run.id)), planned_run.id)
+        self.assertEqual(planned_run.name, "Tester")
+        self.assertEqual(planned_run.machine_id, "Test machine")
+        self.assertEqual(
+            planned_run.experiment_type,
+            ExperimentType.ALTER_BOTH.value
+        )
+        self.assertEqual(planned_run.cpu_physical_cores_total, 8)
+        self.assertEqual(planned_run.cpu_logical_cores_total, 16)
+        self.assertEqual(planned_run.cpu_p_cores_allocated, 4)
+        self.assertEqual(planned_run.cpu_e_cores_allocated, 0)
+        self.assertEqual(planned_run.ram_allocated_limit_mb, 8192)
+
+        self.assertEqual(planned_run.algo, "PPO")
+        self.assertEqual(planned_run.seed, 42)
+        self.assertEqual(
+            planned_run.learning_rate,
+            defaults["learning_rate"]
+        )
+        self.assertEqual(planned_run.batch_size, defaults["batch_size"])
+        self.assertEqual(planned_run.ppo_beta, defaults["beta"])
+        self.assertIsNone(planned_run.sac_tau)
+
+        self.assertEqual(planned_run.sampling_seed, 12345)
+        self.assertTrue(planned_run.adaptability_mode)
+        self.assertTrue(planned_run.meaningful_mode)
+
+        self.assertEqual(
+            planned_run.status,
+            ExperimentStatus.AWAITING_EXECUTION.value
+        )
+
+        self.assertNotIn("final_mean_reward", asdict(planned_run))
+        self.assertNotIn("step_throughput", asdict(planned_run))
+
+
+    def test_planned_run_database_insertion(self):
+        planned_run = self._create_artificial_planned_run()
+
+        migration_path = (
+            generator.ROOT
+            / "storage"
+            / "supabase"
+            / "migrations"
+            / "20261220030000_planned_runs.sql"
+        )
+
+        # ensures a temporary copy of the local database is created rather than connecting to the actual one
+        conn = sqlite3.connect(":memory:")
+        conn.row_factory = sqlite3.Row
+
+        try:
+            conn.executescript(
+                migration_path.read_text(encoding="utf-8")
+            )
+
+            local_store.insert_dict(
+                conn,
+                "planned_runs",
+                asdict(planned_run)
+            )
+
+            row = conn.execute(
+                "SELECT * FROM planned_runs WHERE id = ?",
+                (planned_run.id,)
+            ).fetchone()
+
+            self.assertIsNotNone(row)
+            self.assertIsNone(row["synced_at"])
+
+            # Verifies that every field survived the insertion
+            for field, expected_value in asdict(planned_run).items():
+                with self.subTest(field=field):
+                    self.assertEqual(row[field], expected_value)
+        finally:
+            conn.close()
 
     def test_default_training_parameters(self):
         defaults = generator.get_default_training_parameters()
@@ -88,8 +230,27 @@ class TestGenerateConfig(unittest.TestCase):
         self._test_research_focus("RQ3")
 
     def _test_research_focus(self, research_focus):
+
+        artificial_run = self._create_artificial_planned_run()
+
         with tempfile.TemporaryDirectory() as directory:
-            temporary_plan = Path(directory) / "experiment_plan.json"
+            database_path = Path(directory) / "test_runs.db"
+
+            migration_path = (
+                        generator.ROOT
+                        / "storage"
+                        / "supabase"
+                        / "migrations"
+                        / "20261220030000_planned_runs.sql"
+                    )
+
+            conn = local_store.get_db(database_path)
+            try:
+                conn.executescript(
+                    migration_path.read_text(encoding="utf-8")
+                )
+            finally:
+                conn.close()
 
             with (
                 patch.object(
@@ -97,82 +258,359 @@ class TestGenerateConfig(unittest.TestCase):
                 ),
                 patch.object(generator, "ADAPTABILITY_MODE", True),
                 patch.object(generator, "MEANINGFUL_MODE", True),
-                patch.object(generator, "PLAN_PATH", temporary_plan)
+                patch.object(generator.storage_scripts, "get_name", return_value=artificial_run.name),
+                patch.object(generator.storage_scripts, "get_machine_name", return_value=artificial_run.machine_id),
+                patch.object(local_store, "get_db", side_effect=lambda: sqlite3.connect(database_path)),
+                patch.object(local_store, "init_db")
             ):
                 generator.generate_experiment_plan(count=5, seed=42)
 
-                experiments = json.loads(
-                    temporary_plan.read_text(encoding="utf-8")
-                )
+            conn = local_store.get_db(database_path)
+
+            try:
+                experiments = conn.execute(
+                    "SELECT * FROM planned_runs"
+                ).fetchall()
+            finally:
+                conn.close()
+
 
             self.assertEqual(len(experiments), 5)
 
             defaults = generator.get_default_training_parameters()
 
-            for experiment in experiments:
-                training_parameters = experiment["training_parameters"]
-                hardware = experiment["hardware"]
+            expected_type = {
+                "RQ1": ExperimentType.ALTER_HARDWARE.value,
+                "RQ2": ExperimentType.ALTER_PARAMETERS.value,
+                "RQ3": ExperimentType.ALTER_BOTH.value
+            }[research_focus]
 
+            for experiment in experiments:
                 self.assertEqual(
-                    experiment["research_focus"],
-                    research_focus
+                    experiment["experiment_type"],
+                    expected_type
                 )
+
                 self.assertEqual(
                     experiment["status"],
-                    "Awaiting execution"
+                    ExperimentStatus.AWAITING_EXECUTION.value
                 )
 
+                self.assertEqual(experiment["sampling_seed"], 42)
+
                 if research_focus == "RQ1":
-                    self.assertEqual(training_parameters, defaults)
+                    self.assertEqual(
+                        experiment["learning_rate"],
+                        defaults["learning_rate"]
+                    )
+                    self.assertEqual(
+                        experiment["batch_size"],
+                        defaults["batch_size"]
+                    )
+                    self.assertEqual(
+                        experiment["hidden_units"],
+                        defaults["hidden_units"]
+                    )
 
                 if research_focus == "RQ2":
-                    self.assertEqual(hardware, generator.DEFAULT_HARDWARE)
+                    self.assertEqual(
+                        experiment["cpu_p_cores_allocated"],
+                        generator.DEFAULT_HARDWARE["cpu_cores"]
+                    )
 
                 if research_focus in ("RQ2", "RQ3"):
                     self.assertEqual(
-                        training_parameters["epsilon"],
+                        experiment["ppo_epsilon"],
                         defaults["epsilon"]
                     )
 
-                self.assertIn("cpu_cores", hardware)
-                self.assertIn("memory_limit_gb", hardware)
-
     def test_plan_appends_without_overwriting(self):
+
+        artificial_run = self._create_artificial_planned_run()
+
         with tempfile.TemporaryDirectory() as directory:
-            temporary_plan = Path(directory) / "experiment_plan.json"
-
-            with (
-                patch.object(generator, "RESEARCH_QUESTION_FOCUS", "RQ2"),
-                patch.object(generator, "ADAPTABILITY_MODE", True),
-                patch.object(generator, "MEANINGFUL_MODE", True),
-                patch.object(generator, "PLAN_PATH", temporary_plan)
-            ):
-                generator.generate_experiment_plan(count=3, seed=42)
-
-                experiments = json.loads(
-                    temporary_plan.read_text(encoding="utf-8")
+            database_path = Path(directory) / "test_runs.db"
+            
+            migration_path = (
+                generator.ROOT
+                / "storage"
+                / "supabase"
+                / "migrations"
+                / "20261220030000_planned_runs.sql"
+            )
+            
+            conn = local_store.get_db(database_path)
+            try:
+                conn.executescript(
+                    migration_path.read_text(encoding="utf-8")
                 )
 
-                experiments[0]["status"] = "Done"
+                with (
+                    patch.object(generator, "RESEARCH_QUESTION_FOCUS", "RQ2"),
+                    patch.object(generator, "ADAPTABILITY_MODE", True),
+                    patch.object(generator, "MEANINGFUL_MODE", True),
+                    patch.object(generator.storage_scripts, "get_name", return_value=artificial_run.name),
+                    patch.object(generator.storage_scripts, "get_machine_name", return_value=artificial_run.machine_id),
+                    patch.object(local_store, "get_db", side_effect=lambda: sqlite3.connect(database_path)),
+                    patch.object(local_store, "init_db")
+                ):
+                    generator.generate_experiment_plan(count=5, seed=42)
 
-                temporary_plan.write_text(
-                    json.dumps(experiments, indent=4),
-                    encoding="utf-8"
+                    original = conn.execute(
+                        "SELECT * FROM planned_runs"
+                    ).fetchall()
+
+                    self.assertEqual(len(original), 5)
+
+                    for experiment in original[:2]:
+                        conn.execute(
+                            "UPDATE planned_runs SET status = ? WHERE id = ?",
+                            (
+                                ExperimentStatus.DONE.value,
+                                experiment["id"]
+                            )
+                        )
+
+                    conn.commit()
+
+                    generator.generate_experiment_plan(count=5, seed=43)
+
+                    updated = conn.execute(
+                        "SELECT * FROM planned_runs"
+                    ).fetchall()
+
+                    self.assertEqual(len(updated), 7)
+
+                    original_ids = {row["id"] for row in original}
+                    updated_ids = {row["id"] for row in updated}
+
+                    self.assertTrue(original_ids.issubset(updated_ids))
+
+                    completed = [
+                        row for row in updated
+                        if row["status"] == ExperimentStatus.DONE.value
+                    ]
+
+                    self.assertEqual(len(completed), 2)
+
+                    self.assertEqual(
+                        local_store.count_remaining_experiments(
+                            conn, artificial_run.machine_id
+                        ),
+                        5
+                    )
+
+                    generator.generate_experiment_plan(count=5, seed=44)
+
+                    generator.generate_experiment_plan(count=3, seed=45)
+
+                    final_count = conn.execute(
+                        "SELECT COUNT(*) FROM planned_runs"
+                    ).fetchone()[0]
+
+                    self.assertEqual(final_count, 7)
+
+            finally:
+                conn.close()
+
+    def test_count_remaining_experiments(self):
+        artificial_run = self._create_artificial_planned_run()
+
+        migration_path = (
+                    generator.ROOT
+                    / "storage"
+                    / "supabase"
+                    / "migrations"
+                    / "20261220030000_planned_runs.sql"
                 )
 
-                generator.generate_experiment_plan(count=2, seed=43)
+        conn = sqlite3.connect(":memory:")
+        conn.row_factory = sqlite3.Row
 
-                updated = json.loads(
-                    temporary_plan.read_text(encoding="utf-8")
+        try:
+            conn.executescript(
+                migration_path.read_text(encoding="utf-8")
+            )
+
+            test_cases = [
+                (
+                    ExperimentStatus.AWAITING_EXECUTION.value,
+                    artificial_run.machine_id
+                ),
+                (
+                    ExperimentStatus.AWAITING_EXECUTION.value,
+                    artificial_run.machine_id
+                ),
+                (
+                    ExperimentStatus.EXECUTING.value,
+                    artificial_run.machine_id
+                ),
+                (
+                    ExperimentStatus.DONE.value,
+                    artificial_run.machine_id
+                ),
+                (
+                    ExperimentStatus.FAILURE.value,
+                    artificial_run.machine_id
+                ),
+                (
+                    ExperimentStatus.AWAITING_EXECUTION.value,
+                    "Another machine"
+                )
+            ]
+
+            for status, machine in test_cases:
+
+                experiment = replace(
+                    artificial_run,
+                    id=str(uuid.uuid4()),
+                    status=status,
+                    machine_id=machine
                 )
 
-            self.assertEqual(len(updated), 5)
-            self.assertEqual(updated[0]["status"], "Done")
+                local_store.insert_run(
+                    conn, "planned_runs", experiment
+                )
 
-            ids = [experiment["experiment_id"] for experiment in updated]
+            self.assertEqual(
+                local_store.count_remaining_experiments(
+                    conn, artificial_run.machine_id
+                ),
+                3
+            )
 
-            self.assertEqual(len(ids), len(set(ids)))
-            self.assertEqual(ids, [1, 2, 3, 4, 5])
+            self.assertEqual(
+                local_store.count_remaining_experiments(
+                    conn, "Another machine"
+                ),
+                1
+            )
+
+            self.assertEqual(
+                local_store.count_remaining_experiments(
+                    conn, "Nonexistent machine"
+                ),
+                0
+            )
+
+        finally:
+            conn.close()
+
+    def test_get_next_experiment(self):
+        artificial_run = self._create_artificial_planned_run()
+
+        conn = sqlite3.connect(":memory:")
+        conn.row_factory = sqlite3.Row
+
+        try:
+            local_store.init_db(conn)
+
+            # Empty database
+            self.assertIsNone(
+                local_store.get_next_experiment(
+                    conn, artificial_run.machine_id
+                )
+            )
+
+            # Experiment assigned to another machine
+            other_machine_run = replace(
+                artificial_run,
+                id=str(uuid.uuid4()),
+                machine_id="Another machine"
+            )
+
+            # Completed experiment
+            completed_run = replace(
+                artificial_run,
+                id=str(uuid.uuid4()),
+                status=ExperimentStatus.DONE.value
+            )
+
+            local_store.insert_run(
+                conn, "planned_runs", other_machine_run
+            )
+
+            local_store.insert_run(
+                conn, "planned_runs", completed_run
+            )
+
+            # Neither experiment should be selected
+            self.assertIsNone(
+                local_store.get_next_experiment(
+                    conn, artificial_run.machine_id
+                )
+            )
+
+            # Insert a valid awaiting experiment
+            local_store.insert_run(
+                conn, "planned_runs", artificial_run
+            )
+
+            retrieved_run = local_store.get_next_experiment(
+                conn, artificial_run.machine_id
+            )
+
+            self.assertIsInstance(retrieved_run, PlannedRunData)
+            self.assertEqual(retrieved_run, artificial_run)
+
+        finally:
+            conn.close()
+
+    def test_update_experiment_status(self):
+
+        artificial_run = self._create_artificial_planned_run()
+
+        conn = sqlite3.connect(":memory:")
+        conn.row_factory = sqlite3.Row
+
+        try:
+            local_store.init_db(conn)
+
+            local_store.insert_run(
+                conn, "planned_runs", artificial_run
+            )
+
+            statuses = [
+                ExperimentStatus.EXECUTING,
+                ExperimentStatus.DONE,
+                ExperimentStatus.FAILURE
+            ]
+
+            for status in statuses:
+
+                with self.subTest(status=status):
+
+                    # Simulate previous synchronization
+                    local_store.mark_synced(
+                        conn,
+                        "planned_runs",
+                        123456789,
+                        artificial_run.id
+                    )
+
+                    local_store.update_experiment_status(
+                        conn,
+                        artificial_run.id,
+                        status
+                    )
+
+                    row = conn.execute(
+                        "SELECT * FROM planned_runs WHERE id = ?",
+                        (artificial_run.id,)
+                    ).fetchone()
+
+                    self.assertEqual(row["status"], status.value)
+                    self.assertIsNone(row["synced_at"])
+
+                    # Experiment must no longer be selectable
+                    self.assertIsNone(
+                        local_store.get_next_experiment(
+                            conn, artificial_run.machine_id
+                        )
+                    )
+
+        finally:
+            conn.close()
 
     def test_generated_values_within_ranges(self):
         with (
@@ -202,12 +640,20 @@ class TestGenerateConfig(unittest.TestCase):
         self.assertLessEqual(selected["epsilon"], 0.3)
 
     def test_plan_size_limit(self):
-        with tempfile.TemporaryDirectory() as directory:
-            temporary_plan = Path(directory) / "experiment_plan.json"
 
-            with patch.object(generator, "PLAN_PATH", temporary_plan):
-                with self.assertRaises(ValueError):
-                    generator.generate_experiment_plan(count=26)
+        invalid_counts = [
+            -1,
+            0,
+            generator.MAX_EXPERIMENT_PLAN_SIZE + 1
+        ]
+        with patch.object(local_store, "get_db") as mock_get_db:
+
+            for count in invalid_counts:
+                with self.subTest(count=count):
+                    with self.assertRaises(ValueError):
+                        generator.generate_experiment_plan(count=count)
+
+        mock_get_db.assert_not_called()
 
     def test_generate_config_writes_correct_sections(self):
         with tempfile.TemporaryDirectory() as directory:

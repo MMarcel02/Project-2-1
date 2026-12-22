@@ -9,6 +9,12 @@ class ExperimentType(str, Enum):
     ALTER_PARAMETERS = "alter_parameters"
     ALTER_BOTH = "alter_both"
 
+class ExperimentStatus(str, Enum):
+    AWAITING_EXECUTION = "Awaiting execution"
+    EXECUTING = "Executing"
+    DONE = "Done"
+    FAILURE = "Failure"
+
 
 # Avoids assigning dict for every object and read only
 @dataclass(slots=True, frozen=True)
@@ -99,3 +105,68 @@ class RunData:
         int | None
     )  # RQ2 Target: Total steps until we mark it as converged
     time_to_convergence_s: float | None  # RQ3 Target: Total wall-clock time in seconds
+
+
+@dataclass(slots=True, frozen=True)
+class PlannedRunData:
+    # RunData and PlannedRunData could be simplified with a superclass, but I didn't want to break anything accidentally
+    # RUN Identification - For the sake of simplicity, comments were removed for duplicate fields in RunData
+    id: str  
+    name: str  
+    machine_id: (
+        str  
+    )
+    experiment_type: str 
+    os_name: str  
+     # Hardware specifications
+    cpu_model: str
+    cpu_physical_cores_total: int
+    cpu_logical_cores_total: int
+    cpu_p_cores_allocated: int
+    cpu_e_cores_allocated: int
+    cpu_p_core_max_ghz: float
+    cpu_e_core_max_ghz: float
+    ram_total_mb: int
+    ram_allocated_limit_mb: int | None
+    ram_speed_mhz: int | None
+    ram_type: str | None
+
+    # Hyperparameters
+    algo: str
+    seed: int
+    learning_rate: float
+    learning_rate_schedule: str
+    batch_size: int
+    buffer_size: int
+    normalize: bool
+    hidden_units: int
+    num_layers: int
+    vis_encode_type: str
+    gamma: float
+    reward_strength: float
+    keep_checkpoints: int
+    max_steps: int
+    time_horizon: int
+    summary_freq: int
+
+    # PPO specific
+    ppo_beta: float | None
+    ppo_epsilon: float | None
+    ppo_lambd: float | None
+    ppo_num_epoch: int | None
+
+    # SAC specific
+    sac_buffer_init_steps: int | None
+    sac_tau: float | None
+    sac_steps_per_update: int | None
+    sac_save_replay_buffer: bool | None
+    sac_init_entcoef: float | None
+    sac_reward_signal_steps_per_update: int | None
+
+    # Experiment sampling
+    sampling_seed: int
+    adaptability_mode: bool
+    meaningful_mode: bool
+
+    # Experiment status
+    status: str = ExperimentStatus.AWAITING_EXECUTION.value
