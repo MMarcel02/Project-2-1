@@ -52,6 +52,26 @@ class TestGenerateConfig(unittest.TestCase):
                                                   sampling_seed = 12345
             )
 
+    def _create_artificial_sac_planned_run(self):
+
+        return replace(
+            self._create_artificial_planned_run(),
+
+            algo="SAC",
+
+            ppo_beta=None,
+            ppo_epsilon=None,
+            ppo_lambd=None,
+            ppo_num_epoch=None,
+
+            sac_buffer_init_steps=0,
+            sac_tau=0.005,
+            sac_steps_per_update=10.0,
+            sac_save_replay_buffer=False,
+            sac_init_entcoef=0.5,
+            sac_reward_signal_steps_per_update=10.0
+        )
+
     def _create_test_database(self):
         migration_path = (
             generator.ROOT
@@ -656,15 +676,21 @@ class TestGenerateConfig(unittest.TestCase):
         mock_get_db.assert_not_called()
 
     def test_generate_config_writes_correct_sections(self):
+
+        experiment = replace(
+            self._create_artificial_planned_run(),
+            learning_rate=0.0005,
+            hidden_units=256,
+            gamma=0.95,
+            reward_strength=2.0,
+            time_horizon=128
+        )
+
         with tempfile.TemporaryDirectory() as directory:
-            with patch.object(generator, "OUTPUT_DIRECTORY", Path(directory)):
-                output_path = generator.generate_config(
-                    learning_rate=0.0005,
-                    hidden_units=256,
-                    gamma=0.95,
-                    reward_strength=2.0,
-                    time_horizon=128
-                )
+            with patch.object(
+                generator, "OUTPUT_DIRECTORY", Path(directory)
+            ):
+                output_path = generator.generate_config(experiment)
 
                 with open(output_path, "r", encoding="utf-8") as file:
                     config = yaml.safe_load(file)
@@ -686,27 +712,49 @@ class TestGenerateConfig(unittest.TestCase):
         self.assertEqual(ball_config["time_horizon"], 128)
 
     def test_generate_config_preserves_defaults(self):
-        defaults = generator.get_default_training_parameters()
+
+        experiment = self._create_artificial_planned_run()
 
         with tempfile.TemporaryDirectory() as directory:
-            with patch.object(generator, "OUTPUT_DIRECTORY", Path(directory)):
-                output_path = generator.generate_config(**defaults)
+            with patch.object(
+                generator, "OUTPUT_DIRECTORY", Path(directory)
+            ):
+                output_path = generator.generate_config(experiment)
 
                 with open(output_path, "r", encoding="utf-8") as file:
                     generated = yaml.safe_load(file)
 
-        with open(generator.BASE_CONFIG_TEMPLATE, "r", encoding="utf-8") as file:
+        template = generator.get_base_template("ppo")
+
+        with open(template, "r", encoding="utf-8") as file:
             original = yaml.safe_load(file)
 
         self.assertEqual(generated, original)
 
     def test_generate_config_rejects_unknown_parameter(self):
+
+        experiment = self._create_artificial_planned_run()
+
+        parameters = {
+            "completely_unknown_parameter": 123
+        }
+
         with tempfile.TemporaryDirectory() as directory:
-            with patch.object(generator, "OUTPUT_DIRECTORY", Path(directory)):
-                with self.assertRaises(ValueError):
-                    generator.generate_config(
-                        completely_unknown_parameter=123
-                    )
+            with (
+                patch.object(
+                    generator, "OUTPUT_DIRECTORY", Path(directory)
+                ),
+                patch.object(
+                    generator,
+                    "get_training_parameters_from_planned_run",
+                    return_value=parameters
+                )
+            ):
+                with self.assertRaisesRegex(
+                    ValueError,
+                    "Unknown training parameter"
+                ):
+                    generator.generate_config(experiment)
 
     
     def test_inactive_parameters_keep_defaults(self):
@@ -749,7 +797,343 @@ class TestGenerateConfig(unittest.TestCase):
                 defaults[parameter]
             )
 
+    def _assert_config_round_trip(self, experiment):
+
+        experiment = replace(
+            experiment,
+            learning_rate=0.0007,
+            batch_size=128,
+            buffer_size=8192,
+            hidden_units=256,
+            normalize=True,
+            reward_strength=2.0
+        )
+
+        conn = sqlite3.connect(":memory:")
+        conn.row_factory = sqlite3.Row
+
+        try:
+            local_store.init_db(conn)
+
+            local_store.insert_run(
+                conn,
+                "planned_runs",
+                experiment
+            )
+
+            retrieved_experiment = local_store.get_next_experiment(
+                conn,
+                experiment.machine_id
+            )
+
+            self.assertIsNotNone(retrieved_experiment)
+            self.assertEqual(retrieved_experiment, experiment)
+
+            with tempfile.TemporaryDirectory() as directory:
+
+                with patch.object(
+                    generator,
+                    "OUTPUT_DIRECTORY",
+                    Path(directory)
+                ):
+                    output_path = (
+                        generator.generate_config(
+                            retrieved_experiment
+                        )
+                    )
+
+                self.assertTrue(output_path.exists())
+
+                with open(output_path, "r", encoding="utf-8") as file:
+                    config = yaml.safe_load(file)
+
+                behavior = config["behaviors"]["3DBallHard"]
+
+                # Behavior parameters
+                self.assertEqual(
+                    behavior["trainer_type"],
+                    experiment.algo.lower()
+                )
+                self.assertEqual(
+                    behavior["max_steps"],
+                    experiment.max_steps
+                )
+                self.assertEqual(
+                    behavior["keep_checkpoints"],
+                    experiment.keep_checkpoints
+                )
+                self.assertEqual(
+                    behavior["summary_freq"],
+                    experiment.summary_freq
+                )
+                self.assertEqual(
+                    behavior["time_horizon"],
+                    experiment.time_horizon
+                )
+
+                # Shared hyperparameters
+                hyperparameters = behavior["hyperparameters"]
+
+                for parameter in (
+                    "learning_rate",
+                    "learning_rate_schedule",
+                    "batch_size",
+                    "buffer_size"
+                ):
+                    with self.subTest(parameter=parameter):
+                        self.assertEqual(
+                            hyperparameters[parameter],
+                            getattr(experiment, parameter)
+                        )
+
+                # Network settings
+                network_settings = behavior["network_settings"]
+
+                for parameter in (
+                    "normalize",
+                    "hidden_units",
+                    "num_layers",
+                    "vis_encode_type"
+                ):
+                    with self.subTest(parameter=parameter):
+                        self.assertEqual(
+                            network_settings[parameter],
+                            getattr(experiment, parameter)
+                        )
+
+                self.assertIs(network_settings["normalize"], True)
+
+                # Reward signals
+                extrinsic = behavior["reward_signals"]["extrinsic"]
+
+                self.assertEqual(
+                    extrinsic["gamma"],
+                    experiment.gamma
+                )
+                self.assertEqual(
+                    extrinsic["strength"],
+                    experiment.reward_strength
+                )
+
+                # Algorithm-specific parameters
+                if experiment.algo.upper() == "PPO":
+
+                    expected = {
+                        "beta": experiment.ppo_beta,
+                        "epsilon": experiment.ppo_epsilon,
+                        "lambd": experiment.ppo_lambd,
+                        "num_epoch": experiment.ppo_num_epoch
+                    }
+
+                    excluded = {
+                        "buffer_init_steps",
+                        "tau",
+                        "steps_per_update",
+                        "save_replay_buffer",
+                        "init_entcoef",
+                        "reward_signal_steps_per_update"
+                    }
+
+                else:
+
+                    expected = {
+                        "buffer_init_steps":
+                            experiment.sac_buffer_init_steps,
+                        "tau":
+                            experiment.sac_tau,
+                        "steps_per_update":
+                            experiment.sac_steps_per_update,
+                        "save_replay_buffer":
+                            experiment.sac_save_replay_buffer,
+                        "init_entcoef":
+                            experiment.sac_init_entcoef,
+                        "reward_signal_steps_per_update":
+                            experiment.sac_reward_signal_steps_per_update
+                    }
+
+                    excluded = {
+                        "beta",
+                        "epsilon",
+                        "lambd",
+                        "num_epoch"
+                    }
+
+                    self.assertIs(
+                        hyperparameters["save_replay_buffer"],
+                        False
+                    )
+
+                for parameter, value in expected.items():
+
+                    with self.subTest(parameter=parameter):
+                        self.assertEqual(
+                            hyperparameters[parameter],
+                            value
+                        )
+
+                # Ensure no incompatible hyperparameters exist
+                for parameter in excluded:
+
+                    with self.subTest(excluded=parameter):
+                        self.assertNotIn(
+                            parameter,
+                            hyperparameters
+                        )
+
+        finally:
+            conn.close()
+
+    def test_reconstruct_ppo_training_parameters(self):
+
+        experiment = self._create_artificial_planned_run()
+
+        parameters = (
+            generator.get_training_parameters_from_planned_run(experiment)
+        )
+
+        expected = {
+            "trainer_type": "ppo",
+            "learning_rate": experiment.learning_rate,
+            "learning_rate_schedule": experiment.learning_rate_schedule,
+            "batch_size": experiment.batch_size,
+            "buffer_size": experiment.buffer_size,
+            "normalize": experiment.normalize,
+            "hidden_units": experiment.hidden_units,
+            "num_layers": experiment.num_layers,
+            "vis_encode_type": experiment.vis_encode_type,
+            "gamma": experiment.gamma,
+            "reward_strength": experiment.reward_strength,
+            "keep_checkpoints": experiment.keep_checkpoints,
+            "max_steps": experiment.max_steps,
+            "time_horizon": experiment.time_horizon,
+            "summary_freq": experiment.summary_freq,
+            "beta": experiment.ppo_beta,
+            "epsilon": experiment.ppo_epsilon,
+            "lambd": experiment.ppo_lambd,
+            "num_epoch": experiment.ppo_num_epoch
+        }
+
+        self.assertEqual(parameters, expected)
+        self.assertEqual(len(parameters), 19)
+
+    def test_reconstruct_sac_training_parameters(self):
+
+        experiment = self._create_artificial_sac_planned_run()
+
+        parameters = (
+            generator.get_training_parameters_from_planned_run(
+                experiment
+            )
+        )
+
+        expected = {
+            "trainer_type": "sac",
+            "learning_rate": experiment.learning_rate,
+            "learning_rate_schedule": experiment.learning_rate_schedule,
+            "batch_size": experiment.batch_size,
+            "buffer_size": experiment.buffer_size,
+            "normalize": experiment.normalize,
+            "hidden_units": experiment.hidden_units,
+            "num_layers": experiment.num_layers,
+            "vis_encode_type": experiment.vis_encode_type,
+            "gamma": experiment.gamma,
+            "reward_strength": experiment.reward_strength,
+            "keep_checkpoints": experiment.keep_checkpoints,
+            "max_steps": experiment.max_steps,
+            "time_horizon": experiment.time_horizon,
+            "summary_freq": experiment.summary_freq,
+            "buffer_init_steps": 0,
+            "tau": 0.005,
+            "steps_per_update": 10.0,
+            "save_replay_buffer": False,
+            "init_entcoef": 0.5,
+            "reward_signal_steps_per_update": 10.0
+        }
+
+        self.assertEqual(parameters, expected)
+        self.assertEqual(len(parameters), 21)
+
+        self.assertIs(parameters["save_replay_buffer"], False)
+        self.assertEqual(parameters["buffer_init_steps"], 0)
+
+    def test_ppo_config_round_trip(self):
+
+        experiment = self._create_artificial_planned_run()
+
+        self._assert_config_round_trip(experiment)
+
+    def test_sac_config_round_trip(self):
+
+        experiment = self._create_artificial_sac_planned_run()
+
+        self._assert_config_round_trip(experiment)
+
+    def test_reject_unsupported_trainer(self):
+
+        experiment = replace(
+            self._create_artificial_planned_run(),
+            algo="UNKNOWN"
+        )
+
+        with self.assertRaises(ValueError):
+            generator.get_training_parameters_from_planned_run(
+                experiment
+            )
+
+        with self.assertRaises(ValueError):
+            generator.generate_config(
+                experiment
+            )
+
+    def test_reject_missing_algorithm_parameters(self):
+        experiments = [
+            replace(
+                self._create_artificial_planned_run(),
+                ppo_beta=None
+            ),
+            replace(
+                self._create_artificial_sac_planned_run(),
+                sac_tau=None
+            )
+        ]
+
+        for experiment in experiments:
+
+            with self.subTest(trainer=experiment.algo):
+
+                with self.assertRaises(ValueError):
+
+                    generator.get_training_parameters_from_planned_run(
+                        experiment
+                    )
 
 
+    def test_ignore_irrelevant_algorithm_parameters(self):
+
+        experiment = replace(
+            self._create_artificial_planned_run(),
+            sac_tau=0.005
+        )
+
+        parameters = (
+            generator.get_training_parameters_from_planned_run(
+                experiment
+            )
+        )
+
+        self.assertNotIn("tau", parameters)
+
+        experiment = replace(
+            self._create_artificial_sac_planned_run(),
+            ppo_epsilon=0.2
+        )
+
+        parameters = (
+            generator.get_training_parameters_from_planned_run(
+                experiment
+            )
+        )
+
+        self.assertNotIn("epsilon", parameters)
 if __name__ == "__main__":
     unittest.main()

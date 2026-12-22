@@ -16,7 +16,8 @@ from runner.machine_specs import read_specs
 
 ROOT = Path(__file__).resolve().parent.parent # Parent of this parent folder is root
 
-BASE_CONFIG_TEMPLATE = ROOT / "ml-agents" / "config" / "ppo" / "3DBallHard.yaml"
+BASE_PPO_CONFIG_TEMPLATE = ROOT / "ml-agents" / "config" / "ppo" / "3DBallHard.yaml"
+BASE_SAC_CONFIG_TEMPLATE = ROOT / "ml-agents" / "config" / "sac" / "3DBallHard.yaml"
 OUTPUT_DIRECTORY = ROOT / "configuration" / "generated_configs"
 
 
@@ -43,13 +44,86 @@ DEFAULT_HARDWARE = {
     "memory_limit_gb": None
 } # TODO: Add the additional hardware features here and in hardware.all_ranges.json and current_ranges.json
 
+COMMON_PARAMETER_MAPPING = {
+    "learning_rate": "learning_rate",
+    "learning_rate_schedule": "learning_rate_schedule",
+    "batch_size": "batch_size",
+    "buffer_size": "buffer_size",
+    "normalize": "normalize",
+    "hidden_units": "hidden_units",
+    "num_layers": "num_layers",
+    "vis_encode_type": "vis_encode_type",
+    "gamma": "gamma",
+    "reward_strength": "reward_strength",
+    "keep_checkpoints": "keep_checkpoints",
+    "max_steps": "max_steps",
+    "time_horizon": "time_horizon",
+    "summary_freq": "summary_freq"
+}
 
-def generate_config(**training_parameters):
-    with open(BASE_CONFIG_TEMPLATE, "r", encoding="utf-8") as file:
+PPO_PARAMETER_MAPPING = {
+    "beta": "ppo_beta",
+    "epsilon": "ppo_epsilon",
+    "lambd": "ppo_lambd",
+    "num_epoch": "ppo_num_epoch"
+}
+
+SAC_PARAMETER_MAPPING = {
+    "buffer_init_steps": "sac_buffer_init_steps",
+    "tau": "sac_tau",
+    "steps_per_update": "sac_steps_per_update",
+    "save_replay_buffer": "sac_save_replay_buffer",
+    "init_entcoef": "sac_init_entcoef",
+    "reward_signal_steps_per_update": (
+        "sac_reward_signal_steps_per_update"
+    )
+}
+
+TRAINER_PARAMETER_MAPPINGS = {
+    "ppo": PPO_PARAMETER_MAPPING,
+    "sac": SAC_PARAMETER_MAPPING
+}
+
+SAC_PARAMETER_DEFINITIONS = {
+    "buffer_init_steps": {
+        "section": "hyperparameters"
+    },
+    "tau": {
+        "section": "hyperparameters"
+    },
+    "steps_per_update": {
+        "section": "hyperparameters"
+    },
+    "save_replay_buffer": {
+        "section": "hyperparameters"
+    },
+    "init_entcoef": {
+        "section": "hyperparameters"
+    },
+    "reward_signal_steps_per_update": {
+        "section": "hyperparameters"
+    }
+}
+
+
+def generate_config(run: PlannedRunData):
+
+    training_parameters = (
+        get_training_parameters_from_planned_run(run)
+    )
+
+    trainer_type = run.algo.lower()
+    template = get_base_template(trainer_type=trainer_type)
+    with open(template, "r", encoding="utf-8") as file:
         config = yaml.safe_load(file)
 
     with open(TRAINING_PARAMETERS_ALL_RANGES, "r", encoding="utf-8") as file:
         parameter_definitions = json.load(file)
+
+    if trainer_type == "sac":
+        parameter_definitions.update(
+            SAC_PARAMETER_DEFINITIONS
+        )
 
     ball_config = config["behaviors"]["3DBallHard"]
 
@@ -290,8 +364,10 @@ def generate_experiment_plan(count=25, seed=None):
         sqlite.close()
 
 
-def get_default_training_parameters():
-    with open(BASE_CONFIG_TEMPLATE, "r", encoding="utf-8") as file:
+def get_default_training_parameters(trainer_type: str = "ppo"):
+
+    template = get_base_template(trainer_type=trainer_type)
+    with open(template, "r", encoding="utf-8") as file:
         config = yaml.safe_load(file)
 
     behavior = config["behaviors"]["3DBallHard"]
@@ -311,6 +387,45 @@ def get_default_training_parameters():
 
     return defaults
 
+def get_training_parameters_from_planned_run(run: PlannedRunData) -> dict:
+    trainer_type = run.algo.lower()
+
+    if trainer_type not in TRAINER_PARAMETER_MAPPINGS:
+        raise ValueError(
+            f"The following trainer type {trainer_type} is invalid"
+        )
+
+    full_parameter_mapping = {
+        **COMMON_PARAMETER_MAPPING, 
+        **TRAINER_PARAMETER_MAPPINGS[trainer_type]
+    }
+
+    training_parameters = { "trainer_type": trainer_type }
+
+    for parameter, planned_run_data_attr in full_parameter_mapping.items():
+        value = getattr(run, planned_run_data_attr)
+
+        if value is None:
+            raise ValueError(
+                f"Missing {trainer_type} parameter: {parameter}"
+            )
+
+        training_parameters[parameter] = value
+
+    return training_parameters
+
+def get_base_template(trainer_type: str = "ppo") -> Path:
+
+    trainer_templates = {"ppo": BASE_PPO_CONFIG_TEMPLATE, "sac": BASE_SAC_CONFIG_TEMPLATE}
+
+    type = trainer_type.lower()
+
+    if type not in trainer_templates:
+        raise ValueError(
+            f"Unsupported trainer type: {trainer_type}"
+        )
+
+    return trainer_templates[type]
 
 if __name__ == "__main__":
    
